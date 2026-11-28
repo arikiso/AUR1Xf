@@ -134,7 +134,7 @@ The build system handles:
 3. Applying device-specific patches and modifications.
 4. Integrating additional features and optimizations.
 5. Generating a flashable firmware package.
-6. added better error fixes and skip patches system if fallback and reverting the changes without stopping the whole build
+6. Added better error fixes and skip patches system if fallback and reverting the changes without stopping the whole build
 
 ---
 
