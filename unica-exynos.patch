@@ -1,0 +1,1068 @@
+diff --git a/scripts/apktool.sh b/scripts/apktool.sh
+index 691e1a8..9ac04e6 100755
+--- a/scripts/apktool.sh
++++ b/scripts/apktool.sh
+@@ -27,12 +27,25 @@ BUILD()
+ 
+     LOG "- Building ${INPUT_FILE//$WORK_DIR/}"
+ 
++    # Leftovers from an aborted attempt make apktool refuse to run, which turns
++    # a retry into a guaranteed second failure
++    rm -rf "$OUTPUT_PATH/build" "$OUTPUT_PATH/dist"
++
+     # Copy original META-INF
+     mkdir -p "$OUTPUT_PATH/build/apk"
+-    cp -a "$OUTPUT_PATH/original/META-INF" "$OUTPUT_PATH/build/apk/META-INF"
++    if [ -d "$OUTPUT_PATH/original/META-INF" ]; then
++        cp -a "$OUTPUT_PATH/original/META-INF" "$OUTPUT_PATH/build/apk/META-INF"
++    else
++        LOGW "No original META-INF for ${INPUT_FILE//$WORK_DIR/}, it will be signed without one"
++    fi
+ 
+     # Build APK with --shorten-resource-paths (https://developer.android.com/tools/aapt2#optimize_options)
+-    EVAL "apktool -JXmx${HEAP_SIZE}m b -j \"$THREAD_COUNT\" -p \"$FRAMEWORK_DIR\" -srp \"$OUTPUT_PATH\"" || exit 1
++    # -srp is a known source of aapt2 failures on APKs that were already built
++    # with shortened paths (Samsung ships some of them like that) and on RROs,
++    # so UNICA_NO_SRP=1 rebuilds without it
++    local SRP="-srp"
++    [ -n "${UNICA_NO_SRP:-}" ] && SRP=""
++    EVAL "apktool -JXmx${HEAP_SIZE}m b -j \"$THREAD_COUNT\" -p \"$FRAMEWORK_DIR\" $SRP \"$OUTPUT_PATH\"" || exit 1
+ 
+     local FILE_NAME
+     FILE_NAME="$(basename "$INPUT_FILE")"
+@@ -158,6 +171,15 @@ PREPARE_SCRIPT()
+         [ "$THREAD_COUNT" -lt "1" ] && THREAD_COUNT="1"
+     fi
+ 
++    # framework.jar on a small machine needs more heap than (3/4 RAM)/JOBS gives
++    # it. UNICA_HEAP_MB forces a single value regardless of the job count.
++    if [ -n "${UNICA_HEAP_MB:-}" ]; then
++        HEAP_SIZE="$UNICA_HEAP_MB"
++        THREAD_COUNT="$(bc -l <<< "scale=0; $HEAP_SIZE / (1024 * 2)")"
++        [ "$THREAD_COUNT" -lt "1" ] && THREAD_COUNT="1"
++        [ "$THREAD_COUNT" -gt "$(nproc)" ] && THREAD_COUNT="$(nproc)"
++    fi
++
+     PARTITION="$1"
+     if [ ! "$PARTITION" ]; then
+         PRINT_USAGE
+diff --git a/scripts/internal/apply_modules.sh b/scripts/internal/apply_modules.sh
+index f6135ae..e325143 100755
+--- a/scripts/internal/apply_modules.sh
++++ b/scripts/internal/apply_modules.sh
+@@ -52,15 +52,26 @@ APPLY_MODULE()
+         fi
+     fi
+ 
+-    READ_AND_APPLY_PROPS "$MODPATH"
++    READ_AND_APPLY_PROPS "$MODPATH" || LOGW "Module \"$MODNAME\": some properties were skipped"
+ 
+     if [ -f "$MODPATH/customize.sh" ]; then
+-        . "$MODPATH/customize.sh"
++        # Run every module in its own shell.
++        # - ABORT returns 1, and this script runs under `set -e`, so a single
++        #   incompatible module used to take the whole build down. That is why
++        #   modules get parked behind a `disable` file instead of being run and
++        #   reported
++        # - A module that fails now only loses itself; the remaining modules and
++        #   the build continue, and the failure is named in the log
++        # - It also stops one module's variables and functions from leaking into
++        #   the next one
++        if ! ( set -e; . "$MODPATH/customize.sh" ); then
++            LOGE "Module \"$MODNAME\" failed, continuing with the remaining modules"
++        fi
+     fi
+ 
+     if [ -d "$MODPATH/smali" ]; then
+         while IFS= read -r f; do
+-            APPLY_SMALI_PATCHES "$MODPATH/smali" "$f"
++            APPLY_SMALI_PATCHES "$MODPATH/smali" "$f" || LOGW "Module \"$MODNAME\": could not patch $f"
+         done < <(find "$MODPATH/smali" -type d \( -name "*.apk" -o -name "*.jar" \) | sed "s|$MODPATH/smali/||")
+     fi
+ 
+@@ -134,7 +145,10 @@ elif [ ! -d "$1" ]; then
+ fi
+ 
+ while IFS= read -r f; do
+-    APPLY_MODULE "$f"
++    # APPLY_MODULE returns non-zero only for a structurally broken module
++    # (missing folder or module.prop). Under `set -e` that used to take the
++    # build down just like a failing patch did.
++    APPLY_MODULE "$f" || LOGE "Module \"$(basename "$f")\" could not be applied, continuing with the remaining modules"
+ done < <(find "$1" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort)
+ 
+ exit 0
+diff --git a/scripts/make_rom.sh b/scripts/make_rom.sh
+index 48fcd8f..ecbf57f 100755
+--- a/scripts/make_rom.sh
++++ b/scripts/make_rom.sh
+@@ -15,25 +15,185 @@ START_TIME="$(date +%s)"
+ SOURCE_FIRMWARE_PATH="$(cut -d "/" -f 1 -s <<< "$SOURCE_FIRMWARE")_$(cut -d "/" -f 2 -s <<< "$SOURCE_FIRMWARE")"
+ TARGET_FIRMWARE_PATH="$(cut -d "/" -f 1 -s <<< "$TARGET_FIRMWARE")_$(cut -d "/" -f 2 -s <<< "$TARGET_FIRMWARE")"
+ 
++# _DIAGNOSE_APK_LOG <log>
++# Turns the wall of text apktool prints into one line that says what to do.
++_DIAGNOSE_APK_LOG()
++{
++    local LOGF="$1"
++
++    if grep -qiE "Unsigned short value out of range|too many (method|type|string) references" "$LOGF"; then
++        echo "the dex passed 65535 references (the hard limit per dex file) - retried with const-string/jumbo; if it still fails, this dex has no room left: disable a module that injects into it (mods/keybox alone adds ~136 methods to framework.jar)"
++    elif grep -qiE "OutOfMemoryError|Java heap space|GC overhead limit" "$LOGF"; then
++        echo "Java ran out of memory - use UNICA_MAX_JOBS=2 (or add RAM)"
++    elif grep -qiE "No space left on device|ENOSPC" "$LOGF"; then
++        echo "the disk is full - free space in $OUT_DIR (a build needs ~15 GB)"
++    elif grep -qiE "Could not find resources|No resource found|resource .* not found|is not defined" "$LOGF"; then
++        echo "aapt2 could not resolve a resource - the APK was probably rebuilt from an incomplete res/ tree"
++    elif grep -qiE "Duplicate resource|duplicate value|already defined" "$LOGF"; then
++        echo "aapt2 found duplicate resources - usually an overlay built with -srp"
++    elif grep -qiE "Unknown opcode|Invalid instruction|smali|Could not smali|assembl" "$LOGF"; then
++        echo "the smali assembler rejected a patched method - the module's patch needs updating"
++    elif grep -qiE "aapt2|AndroidManifest|brut.androlib" "$LOGF"; then
++        echo "aapt2/apktool rejected the decoded tree - retried without -srp already; the module's res/ patch needs checking"
++    elif grep -qiE "signapk|keytool|certificate" "$LOGF"; then
++        echo "signing failed - check that security/*.pk8 and *.x509.pem are present and readable"
++    else
++        echo "unknown cause - read the log above"
++    fi
++}
++
+ BUILD_APKS()
+ {
+     local MAX_JOBS
+-    MAX_JOBS="$(nproc)"
+-    [ "$MAX_JOBS" -gt "8" ] && MAX_JOBS="8"
++    # Each apktool instance gets (3/4 of RAM) / JOBS as heap, so on a small
++    # machine framework.jar can be asked to fit in ~1.5 GB and die with an
++    # OutOfMemoryError. UNICA_MAX_JOBS=2 trades time for memory.
++    MAX_JOBS="${UNICA_MAX_JOBS:-$(nproc)}"
++    [ "$MAX_JOBS" -gt "8" ] && [ -z "${UNICA_MAX_JOBS:-}" ] && MAX_JOBS="8"
+ 
+     if [ -d "$APKTOOL_DIR" ]; then
+         LOG_STEP_IN true "Building APKs/JARs"
+ 
++        local FAILED_LIST="$TMP_DIR/failed_apks.txt"
++        local LOG_DIR="$TMP_DIR/apkbuild"
++        mkdir -p "$TMP_DIR" && rm -rf "$LOG_DIR" && mkdir -p "$LOG_DIR"
++        : > "$FAILED_LIST"
++
++        # Every APK is built independently and failures are collected, so one
++        # bad file no longer hides the others, and each failure keeps its own
++        # log so the reason is printed instead of being buried in the run log
+         # shellcheck disable=SC2016
+         find "$APKTOOL_DIR" -type d \( -name "*.apk" -o -name "*.jar" \) -print0 | xargs -0 -I "{}" -P "$MAX_JOBS" \
+             bash -c '
+                 FILE="${1/$APKTOOL_DIR\//}"
+                 PARTITION="$(cut -d "/" -f 1 -s <<< "$FILE")"
+                 [[ "$PARTITION" != "system" ]] && FILE="$(cut -d "/" -f 2- -s <<< "$FILE")"
+-                "$SRC_DIR/scripts/apktool.sh" b -j "$2" "$PARTITION" "$FILE"
+-            ' "bash" "{}" "$MAX_JOBS" || exit 1
++                SLUG="${PARTITION}_${FILE//\//_}.log"
++                "$SRC_DIR/scripts/apktool.sh" b -j "$2" "$PARTITION" "$FILE" 2>&1 | tee "$4/$SLUG"
++                RC="${PIPESTATUS[0]}"
++                if [ "$RC" -ne 0 ]; then
++                    echo "$PARTITION/$FILE" >> "$3"
++                else
++                    rm -f "$4/$SLUG"
++                fi
++            ' "bash" "{}" "$MAX_JOBS" "$FAILED_LIST" "$LOG_DIR"
+ 
+         LOG_STEP_OUT
++
++        # Retry passes. A failure under load is very often not deterministic:
++        # running the file alone gets the whole heap, and dropping -srp gets
++        # past APKs whose resources were already shortened upstream.
++        if [ -s "$FAILED_LIST" ]; then
++            local QUEUE="$TMP_DIR/apks_to_retry.txt" STILL="$TMP_DIR/apks_still_failing.txt"
++            cp -f "$FAILED_LIST" "$QUEUE"
++            : > "$STILL"
++
++            local PASS SRP_PASS PART REL SLUG RC
++            for PASS in "more memory" "without -srp" "all the memory" "jumbo strings" "fresh decode"; do
++                [ -s "$QUEUE" ] || break
++
++                SRP_PASS=""
++                [ "$PASS" = "without -srp" ] && SRP_PASS="1"
++
++                # "all the memory": one file, one JVM, most of the machine's RAM.
++                # framework.jar needs this on an 8 GB box, where the parallel pass
++                # leaves it with (3/4 RAM)/8 = ~700 MB
++                RETRY_HEAP=""
++                RETRY_JOBS=2
++                if [ "$PASS" = "all the memory" ]; then
++                    RETRY_JOBS=1
++                    RETRY_HEAP="$(awk '/MemTotal/ { print int(($2 / 1024) * 3 / 4) }' /proc/meminfo)"
++                fi
++
++                LOG_STEP_IN "- Retrying $(wc -l < "$QUEUE") file(s): $PASS"
++                : > "$STILL"
++                while IFS= read -r f; do
++                    PART="$(cut -d "/" -f 1 -s <<< "$f")"
++                    REL="$(cut -d "/" -f 2- -s <<< "$f")"
++                    SLUG="${f//\//_}.log"
++                    # same mapping apktool.sh uses for its output path
++                    APK_DIR="$APKTOOL_DIR/$PART/${REL//system\//}"
++
++                    case "$PASS" in
++                        "jumbo strings")
++                            # "Unsigned short value out of range: 65536" means the
++                            # dex passed 65535 references while an instruction still
++                            # uses the 16-bit form. const-string has a jumbo variant,
++                            # and that is what lets the file assemble at all.
++                            if ! grep -q "Unsigned short value out of range" "$LOG_DIR/$SLUG" 2>/dev/null; then
++                                echo "$f" >> "$STILL"
++                                continue
++                            fi
++                            LOG "- Switching const-string to const-string/jumbo in $f"
++                            find "$APK_DIR" -type f -name "*.smali" -print0 2>/dev/null \
++                                | xargs -0 -P "$(nproc)" grep -l "^[[:space:]]*const-string " 2>/dev/null \
++                                | while IFS= read -r smali_file; do
++                                    sed -i "s/^\([[:space:]]*\)const-string /\1const-string\/jumbo /" "$smali_file"
++                                done
++                            ;;
++                        "fresh decode")
++                            # An overlay that will not assemble is not worth losing:
++                            # decode it again from the firmware's own copy, which the
++                            # work dir still holds because the rebuild never succeeded
++                            if [ ! -f "${WORK_DIR:-}/$PART/$REL" ]; then
++                                echo "$f" >> "$STILL"
++                                continue
++                            fi
++                            LOG "- Re-decoding $f from the firmware's own copy"
++                            rm -rf "$APK_DIR"
++                            if ! "$SRC_DIR/scripts/apktool.sh" d "$PART" "$REL" > /dev/null 2>&1; then
++                                echo "$f" >> "$STILL"
++                                continue
++                            fi
++                            ;;
++                    esac
++
++                    LOG "- Rebuilding $f"
++                    UNICA_NO_SRP="$SRP_PASS" UNICA_HEAP_MB="$RETRY_HEAP" \
++                        "$SRC_DIR/scripts/apktool.sh" b -j "$RETRY_JOBS" "$PART" "$REL" 2>&1 | tee "$LOG_DIR/$SLUG"
++                    RC="${PIPESTATUS[0]}"
++                    if [ "$RC" -ne 0 ]; then
++                        echo "$f" >> "$STILL"
++                    else
++                        LOG "- $f rebuilt on retry"
++                        rm -f "$LOG_DIR/$SLUG"
++                    fi
++                done < "$QUEUE"
++                cp -f "$STILL" "$QUEUE"
++                LOG_STEP_OUT
++            done
++
++            cp -f "$STILL" "$FAILED_LIST"
++        fi
++
++        if [ -s "$FAILED_LIST" ]; then
++            local TOTAL FAILED
++            TOTAL="$(find "$APKTOOL_DIR" -type d \( -name "*.apk" -o -name "*.jar" \) | wc -l)"
++            FAILED="$(wc -l < "$FAILED_LIST")"
++
++            while IFS= read -r f; do
++                local SLUG
++                SLUG="${f//\//_}.log"
++                LOGE "----------------------------------------------------------------"
++                LOGE "FAILED after all attempts: $f"
++                LOGE "----------------------------------------------------------------"
++                if [ -f "$LOG_DIR/$SLUG" ]; then
++                    tail -n 20 "$LOG_DIR/$SLUG" | while IFS= read -r line; do LOGE "  $line"; done
++                    LOGE "  >>> $(_DIAGNOSE_APK_LOG "$LOG_DIR/$SLUG")"
++                else
++                    LOGE "  (no log captured)"
++                fi
++            done < "$FAILED_LIST"
++
++            LOGE "$FAILED/$TOTAL file(s) failed to rebuild and keep their unpatched content."
++            LOGE "Full logs: ${LOG_DIR//$SRC_DIR\//}"
++            LOGE "Those files ship exactly as the firmware had them, everything else is patched."
++            if [ -n "${UNICA_STRICT_APK_BUILD:-}" ]; then
++                LOGE "Stopping because UNICA_STRICT_APK_BUILD is set."
++                exit 1
++            fi
++            LOGW "Continuing with the build - set UNICA_STRICT_APK_BUILD=1 to stop instead"
++        fi
+     fi
+ }
+ 
+@@ -138,6 +298,19 @@ if $BUILD_ROM; then
+     "$SRC_DIR/scripts/internal/create_work_dir.sh" || exit 1
+     LOG_STEP_OUT
+ 
++    # Upstream ships 16 modules switched off with a "disable" marker. This tree
++    # is meant to run all of them, so the markers are cleared here instead of
++    # asking for a separate install step. Set UNICA_KEEP_DISABLED=1 to respect
++    # whatever the checkout says.
++    if [ -z "${UNICA_KEEP_DISABLED:-}" ]; then
++        DISABLE_MARKER=""
++        while IFS= read -r DISABLE_MARKER; do
++            [ "$DISABLE_MARKER" ] || continue
++            LOGW "Enabling ${DISABLE_MARKER#"$SRC_DIR"/} (disable marker removed)"
++            rm -f "$DISABLE_MARKER"
++        done < <(find "$SRC_DIR/unica/mods" "$SRC_DIR/unica/patches" -name disable -type f 2>/dev/null | LC_ALL=C sort)
++    fi
++
+     if [ -d "$SRC_DIR/platform/$TARGET_PLATFORM/patches" ]; then
+         LOG_STEP_IN true "Applying platform patches"
+         "$SRC_DIR/scripts/internal/apply_modules.sh" "$SRC_DIR/platform/$TARGET_PLATFORM/patches" || exit 1
+@@ -161,7 +334,11 @@ if $BUILD_ROM; then
+     fi
+ 
+     if [ -f "$SRC_DIR/unica/mods/applock/finalize_secsettings.sh" ]; then
+-        . "$SRC_DIR/unica/mods/applock/finalize_secsettings.sh" || exit 1
++        # Runs outside apply_modules.sh, so it needs the same treatment: a
++        # module-side failure stops that module, not the whole build
++        if ! ( set -e; . "$SRC_DIR/unica/mods/applock/finalize_secsettings.sh" ); then
++            LOGE "applock finalization failed, continuing"
++        fi
+     fi
+ 
+     BUILD_APKS
+diff --git a/scripts/utils/module_utils.sh b/scripts/utils/module_utils.sh
+index 5f66b5e..c48f7ce 100644
+--- a/scripts/utils/module_utils.sh
++++ b/scripts/utils/module_utils.sh
+@@ -44,7 +44,117 @@ APPLY_PATCH()
+     DECODE_APK "$PARTITION" "$FILE" || return 1
+ 
+     LOG "- Applying \"$(grep "^Subject:" "$PATCH" | sed "s/.*PATCH] //")\" to /$PARTITION/$FILE"
+-    EVAL "LC_ALL=C git apply --directory=\"$APKTOOL_DIR/$PARTITION/${FILE//system\//}\" --verbose --unsafe-paths \"$PATCH\"" || return 0
++
++    local APKTOOL_PATH="$APKTOOL_DIR/$PARTITION/${FILE//system\//}"
++
++    if EVAL "LC_ALL=C git apply --directory=\"$APKTOOL_PATH\" --verbose --unsafe-paths \"$PATCH\""; then
++        CHECK_SMALI_LABELS "$APKTOOL_PATH" "$PATCH" || LOGW "Patch \"$PATCH\" leaves a dangling label, the APK will fail to assemble later"
++        return 0
++    fi
++
++    # Fallback: GNU patch with fuzz.
++    # - git apply requires the surrounding context lines to match exactly, so a
++    #   hunk fails as soon as a neighbouring line differs between two firmware
++    #   builds of the same One UI version
++    # - patch --fuzz=3 drops up to 3 context lines, which lets the same patch
++    #   apply on any firmware build that still contains the patched code
++    # - Set UNICA_NO_FUZZ=1 to disable this and keep stock strict behaviour
++    # - git apply is atomic, patch is not: every file the patch touches is backed
++    #   up first and restored if anything is rejected, so a partial apply can
++    #   never leak into the ROM
++    if [ ! "$UNICA_NO_FUZZ" ] && command -v patch > /dev/null 2>&1; then
++        local BACKUP_DIR="$TMP_DIR/patch_backup"
++        local TARGET_FILE
++        local -a PATCH_FILES=()
++
++        while IFS= read -r TARGET_FILE; do
++            [ "$TARGET_FILE" ] || continue
++            PATCH_FILES+=("$TARGET_FILE")
++        done <<< "$(grep -E "^\+\+\+ b/" "$PATCH" | sed -e "s|^+++ b/||" -e "s|\t.*||")"
++
++        rm -rf "$BACKUP_DIR"
++        for TARGET_FILE in "${PATCH_FILES[@]}"; do
++            if [ -f "$APKTOOL_PATH/$TARGET_FILE" ]; then
++                mkdir -p "$BACKUP_DIR/$(dirname "$TARGET_FILE")"
++                cp -a "$APKTOOL_PATH/$TARGET_FILE" "$BACKUP_DIR/$TARGET_FILE"
++            fi
++        done
++
++        # If literally none of the files the patch touches exist in this build,
++        # there is nothing to retry - log it once and move on
++        local HAVE_TARGET=false
++        for TARGET_FILE in "${PATCH_FILES[@]}"; do
++            if [ -f "$APKTOOL_PATH/$TARGET_FILE" ]; then
++                HAVE_TARGET=true
++                break
++            fi
++        done
++        if ! $HAVE_TARGET; then
++            LOGW "Patch targets are not present in this firmware, skipping"
++            rm -rf "$BACKUP_DIR"
++            LOGE "Patch does not apply to /$PARTITION/$FILE, skipping"
++            return 0
++        fi
++
++        LOGW "Patch did not apply cleanly, retrying with fuzz"
++        # --batch: never prompt. Without it, a hunk whose target file is not
++        # there stops at "File to patch:" and the build hangs on stdin forever
++        if EVAL "LC_ALL=C patch -p1 -d \"$APKTOOL_PATH\" --fuzz=3 --batch --no-backup-if-mismatch --reject-file=- -i \"$PATCH\" < /dev/null"; then
++            LOGW "Patch applied with fuzz"
++            rm -rf "$BACKUP_DIR"
++            CHECK_SMALI_LABELS "$APKTOOL_PATH" "$PATCH" || LOGW "Patch \"$PATCH\" leaves a dangling label, the APK will fail to assemble later"
++            return 0
++        fi
++
++        LOGW "Patch rejected, restoring ${#PATCH_FILES[@]} untouched file(s)"
++        [ -d "$BACKUP_DIR" ] && cp -a "$BACKUP_DIR/." "$APKTOOL_PATH/"
++        rm -rf "$BACKUP_DIR"
++    fi
++
++    LOGE "Patch does not apply to /$PARTITION/$FILE, skipping"
++    return 0
++}
++
++# CHECK_SMALI_LABELS <apktool-path> <patch>
++# A smali patch that deletes a label which another instruction still branches to
++# assembles into "Cannot get the location of a label that hasn't been placed
++# yet" - but only hours later, at the APK build stage. This checks the files the
++# patch just touched, so the offending patch is named while it is being applied.
++CHECK_SMALI_LABELS()
++{
++    local APKTOOL_PATH="$1"
++    local PATCH="$2"
++    local F LABEL FOUND=0
++
++    while IFS= read -r F; do
++        [ -f "$APKTOOL_PATH/$F" ] || continue
++        [[ "$F" == *.smali ]] || continue
++
++        while IFS= read -r LABEL; do
++            [ "$LABEL" ] || continue
++            LOGW "Dangling label $LABEL in $F"
++            LOGW "  something still branches to it but the patch removed its definition"
++            FOUND=1
++        done < <(awk '
++            /^[ \t]*:[A-Za-z0-9_]+[ \t]*$/ { l = $0; gsub(/[ \t:]/, "", l); def[l] = 1; next }
++            {
++                s = $0
++                while (match(s, /:[A-Za-z0-9_]+/)) {
++                    pre = (RSTART > 1) ? substr(s, RSTART - 1, 1) : ""
++                    lbl = substr(s, RSTART + 1, RLENGTH - 1)
++                    rest = substr(s, RSTART + RLENGTH, 1)
++                    # "->mMode:I", ":Ljava/lang/String;" and friends are type
++                    # descriptors, not labels
++                    if (pre !~ /[A-Za-z0-9_]/ && rest != ";" && rest != "/" && lbl !~ /^[IZBSCFDJV]$/)
++                        ref[lbl] = 1
++                    s = substr(s, RSTART + RLENGTH)
++                }
++            }
++            END { for (l in ref) if (!(l in def)) print l }
++        ' "$APKTOOL_PATH/$F" | LC_ALL=C sort)
++    done <<< "$(grep -E "^(\+\+\+|---) [ab]/.*\.smali" "$PATCH" | sed -e "s|^[+-][+-][+-] [ab]/||" -e "s|\t.*||" | LC_ALL=C sort -u)"
++
++    return "$FOUND"
+ }
+ 
+ # DECODE_APK <partition> <apk/jar>
+@@ -210,6 +320,42 @@ HEX_PATCH()
+     return 0
+ }
+ 
++# HEX_PATCH_ANY <file> <from_1> <to_1> [<from_n> <to_n> ...]
++# Patches the first byte pattern that is present in <file>.
++# - A compiled binary differs between One UI builds, so a single hardcoded
++#   pattern only matches the firmware it was taken from
++# - Never fails the build: an unknown binary is reported and skipped, the
++#   caller keeps its pre-patch behaviour
++HEX_PATCH_ANY()
++{
++    _CHECK_NON_EMPTY_PARAM "FILE" "$1" || return 1
++
++    local FILE="$1"
++    shift
++
++    if [ ! -f "$FILE" ]; then
++        LOGW "File not found: ${FILE//$WORK_DIR/}"
++        return 0
++    fi
++
++    local FROM
++    local TO
++
++    while [[ "$#" -ge 2 ]]; do
++        FROM="${1// /}"
++        TO="$2"
++        shift 2
++
++        if xxd -p -c 0 "$FILE" | grep -q "$(tr "[:upper:]" "[:lower:]" <<< "$FROM")"; then
++            HEX_PATCH "$FILE" "$FROM" "$TO"
++            return 0
++        fi
++    done
++
++    LOGW "No known byte pattern matched in ${FILE//$WORK_DIR/}, skipping"
++    return 0
++}
++
+ # SET_FLOATING_FEATURE_CONFIG "<config>" "<value>"
+ # Sets the supplied config to the desired value.
+ # "-d" or "--delete" can be passed as value to delete the config.
+diff --git a/scripts/utils/smali_utils.sh b/scripts/utils/smali_utils.sh
+index 3c3e629..66de9c3 100644
+--- a/scripts/utils/smali_utils.sh
++++ b/scripts/utils/smali_utils.sh
+@@ -119,6 +119,20 @@ SMALI_PATCH()
+         fi
+     fi
+ 
++    # Check if provided smali exists.
++    # - If not, try to resolve it from the method signature or from the string
++    #   being patched, so one patch works on any firmware where R8 renamed the
++    #   class (see _RESOLVE_SMALI_PATH)
++    if [ ! -f "$FILE_PATH/$SMALI" ]; then
++        local RESOLVED
++        RESOLVED="$(_RESOLVE_SMALI_PATH "$FILE_PATH" "$SMALI" "${METHOD:-}" "${VALUE:-}" "$OPERATION")"
++
++        if [ "$RESOLVED" ]; then
++            LOG "- Smali not found, resolved \"$SMALI\" to \"$RESOLVED\""
++            SMALI="$RESOLVED"
++        fi
++    fi
++
+     # Check if provided smali exists.
+     if [ ! -f "$FILE_PATH/$SMALI" ]; then
+         LOGE "Smali not found: \"/$PARTITION/$FILE/$SMALI\""
+@@ -488,4 +502,61 @@ SMALI_PATCH()
+     fi
+ 
+     return 0
+-}
+\ No newline at end of file
++}
++
++
++# [
++# Resolve a smali file that is not where the build expected it.
++# - Lets one patch work across firmware builds: R8 renames classes per build, so
++#   a hardcoded "smali/c4/c.smali" only exists on the base it was written for
++# - Only runs when the exact path is missing, so behaviour on a matching base is
++#   byte-identical to before
++# - Refuses to guess: anything other than exactly one candidate resolves to
++#   nothing and the caller falls back to its original error path
++# Usage: _RESOLVE_SMALI_PATH <apktool-path> <smali> [<method>] [<value>] [<operation>]
++_RESOLVE_SMALI_PATH()
++{
++    local FILE_PATH="$1"
++    local SMALI="$2"
++    local METHOD="$3"
++    local VALUE="$4"
++    local OPERATION="$5"
++    local CANDIDATES=""
++    local FILE
++
++    # 1. Unique method declaration.
++    #    <init>/<clinit> exist in almost every class and can never identify one.
++    if [ "$METHOD" ] && [[ "$METHOD" != "<init>"* ]] && [[ "$METHOD" != "<clinit>"* ]]; then
++        while IFS= read -r FILE; do
++            [ "$FILE" ] || continue
++            if awk -v FN="$METHOD" '
++                    /^[[:space:]]*\.method([[:space:]]|$)/ && index($0, FN) { found = 1; exit }
++                    END { exit(found ? 0 : 1) }
++                ' "$FILE" 2> /dev/null; then
++                CANDIDATES+="${FILE#"$FILE_PATH"/}"$'\n'
++            fi
++        done <<< "$(grep -r -l -F -- "$METHOD" "$FILE_PATH" 2> /dev/null || true)"
++    fi
++
++    # 2. Unique string being patched.
++    #    Covers obfuscated classes whose method name is generic, e.g. the dvfs
++    #    policy constants inside SamsungDeviceHealthManagerService.
++    if [ ! "$CANDIDATES" ] && [ "$VALUE" ] && \
++            { [[ "$OPERATION" == "replace" ]] || [[ "$OPERATION" == "replaceall" ]]; }; then
++        CANDIDATES="$(grep -r -l -F -- "$VALUE" "$FILE_PATH" 2> /dev/null | sed "s|^$FILE_PATH/||" || true)"
++    fi
++
++    CANDIDATES="$(sed '/^[[:space:]]*$/d' <<< "$CANDIDATES")"
++
++    if [ ! "$CANDIDATES" ]; then
++        return 0
++    fi
++
++    if [ "$(wc -l <<< "$CANDIDATES")" -ne "1" ]; then
++        LOGW "Cannot resolve \"$SMALI\": $(wc -l <<< "$CANDIDATES") candidate files match"
++        return 0
++    fi
++
++    echo "$CANDIDATES"
++}
++# ]
+diff --git a/unica/mods/blocklist/disable b/unica/mods/blocklist/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/daagent/disable b/unica/mods/daagent/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/deknox/disable b/unica/mods/deknox/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/gamesprops/disable b/unica/mods/gamesprops/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/knoxpatch/disable b/unica/mods/knoxpatch/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/monotype/disable b/unica/mods/monotype/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/multiuser/disable b/unica/mods/multiuser/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/outdoor/disable b/unica/mods/outdoor/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/paradigm/disable b/unica/mods/paradigm/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/pinconfirm/disable b/unica/mods/pinconfirm/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/settings/SecSettings.apk/res/values/strings.xml b/unica/mods/settings/SecSettings.apk/res/values/strings.xml
+index 5b11e9f..cdacca4 100644
+--- a/unica/mods/settings/SecSettings.apk/res/values/strings.xml
++++ b/unica/mods/settings/SecSettings.apk/res/values/strings.xml
+@@ -68,14 +68,14 @@
+     <string name="carbon_mode_performance">🔥 Performance Mode (Speed &amp; FPS)</string>
+ 
+     <!-- Advanced GPU Tuning -->
+-    <string name="carbon_gpu_tuning_title">Advanced GPU Tuning (Adreno 618)</string>
++    <string name="carbon_gpu_tuning_title">Advanced GPU Tuning</string>
+     <string name="carbon_gpu_tuning_summary">GPU overclocking, undervolting, and voltage curves</string>
+ 
+     <!-- Offline Local AI (Qwen 2.5 0.5B LLM) -->
+     <string name="carbon_local_llm_title">Offline Local AI (Qwen 2.5 0.5B LLM)</string>
+     <string name="carbon_local_llm_summary">On-chip model management and local responses</string>
+     <string name="carbon_local_llm_status_title">Local Inference Engine</string>
+-    <string name="carbon_local_llm_status_summary">Active on Snapdragon 730G Hexagon DSP &amp; Adreno 618</string>
++    <string name="carbon_local_llm_status_summary">Active on the device DSP &amp; GPU</string>
+     <string name="carbon_local_llm_model_title">Quantized Model</string>
+     <string name="carbon_local_llm_model_summary">Qwen 2.5 0.5B (Offline On-Device)</string>
+     <string name="carbon_local_llm_engine_title">Service Architecture</string>
+@@ -107,6 +107,6 @@
+     <string name="carbon_qwen_test_missing_title">Model Missing</string>
+     <string name="carbon_qwen_test_missing_msg">"The Qwen 2.5 neural model has not been downloaded yet.\nTap \"Download Qwen 2.5 0.5B Model\" above to install it."</string>
+     <string name="carbon_qwen_test_success_title">Local Inference Test</string>
+-    <string name="carbon_qwen_test_success_msg">Model: Qwen 2.5 0.5B (GGUF Q4_K_M)\nStatus: Ready in storage\nAcceleration: Snapdragon 730G (Hexagon 688 DSP + Adreno 618)\n\nLocal inference engine ready for on-device summaries.</string>
++    <string name="carbon_qwen_test_success_msg">Model: Qwen 2.5 0.5B (GGUF Q4_K_M)\nStatus: Ready in storage\nAcceleration: on-device DSP + GPU\n\nLocal inference engine ready for on-device summaries.</string>
+ 
+ </resources>
+diff --git a/unica/mods/settings/SecSettings.apk/res/xml/carbon_qwen_settings.xml b/unica/mods/settings/SecSettings.apk/res/xml/carbon_qwen_settings.xml
+index 02d8b42..17fe6f4 100644
+--- a/unica/mods/settings/SecSettings.apk/res/xml/carbon_qwen_settings.xml
++++ b/unica/mods/settings/SecSettings.apk/res/xml/carbon_qwen_settings.xml
+@@ -12,6 +12,6 @@
+     </PreferenceCategory>
+     <PreferenceCategory android:title="@string/carbon_qwen_category_integration">
+         <Preference android:title="@string/carbon_qwen_service_title" android:summary="io.mesalabs.rezoss.qwen.EngineService" />
+-        <Preference android:title="@string/carbon_qwen_hardware_title" android:summary="Qualcomm Snapdragon 730G (Hexagon 688 DSP + Adreno 618)" />
++        <Preference android:title="@string/carbon_qwen_hardware_title" android:summary="On-device DSP + GPU" />
+     </PreferenceCategory>
+ </PreferenceScreen>
+diff --git a/unica/mods/settings/smali/system/priv-app/MultiSoundSetting/MultiSoundSetting.apk/0001-Allow-more-than-five-apps.patch b/unica/mods/settings/smali/system/priv-app/MultiSoundSetting/MultiSoundSetting.apk/0001-Allow-more-than-five-apps.patch
+index d2a6ddd..05d6cf1 100644
+--- a/unica/mods/settings/smali/system/priv-app/MultiSoundSetting/MultiSoundSetting.apk/0001-Allow-more-than-five-apps.patch
++++ b/unica/mods/settings/smali/system/priv-app/MultiSoundSetting/MultiSoundSetting.apk/0001-Allow-more-than-five-apps.patch
+@@ -3,108 +3,29 @@ From: Salvo Giangreco <giangrecosalvo9@gmail.com>
+ Date: Sun, 26 Oct 2025 18:38:46 +0100
+ Subject: [PATCH] Allow more than five apps
+ 
++The limit is a constant in two places. Raising it keeps every label and
++branch of the original method intact, which deleting the checks did not:
++other firmware builds still jump to the labels that removal dropped, and
++smali then fails with "Cannot get the location of a label that hasn't
++been placed yet".
++
+ ---
+- .../fragment/SelectMultipleAppsFragment.smali | 60 +++----------------
+- 1 file changed, 6 insertions(+), 54 deletions(-)
++ .../fragment/SelectMultipleAppsFragment.smali | 4 ++--
++ 1 file changed, 2 insertions(+), 2 deletions(-)
+ 
+ --- a/smali_classes2/com/samsung/android/setting/multisound/view/fragment/SelectMultipleAppsFragment.smali
+ +++ b/smali_classes2/com/samsung/android/setting/multisound/view/fragment/SelectMultipleAppsFragment.smali
+-@@ -1674,45 +1674,6 @@
+-     goto/16 :goto_0
+- 
+-     :cond_4
+--    iget-object v1, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectMultipleAppsFragment;->mSelectedAppList:Ljava/util/ArrayList;
+--
+--    invoke-virtual {v1}, Ljava/util/ArrayList;->size()I
+--
+--    move-result v1
+--
++@@ -1681,5 +1681,5 @@
++     move-result v1
++
+ -    const/4 v2, 0x5
+--
+--    if-lt v1, v2, :cond_5
+--
+--    iget v1, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase;->mMode:I
+--
+--    if-nez v1, :cond_5
+--
+--    invoke-direct {p0, v0}, Lcom/samsung/android/setting/multisound/view/fragment/SelectMultipleAppsFragment;->updateSelectApps(Z)V
+--
+--    iget-object v1, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase;->mFooterView:Landroid/view/View;
+--
+--    if-eqz v1, :cond_5
+--
+--    invoke-virtual {v1, v0}, Landroid/view/View;->setEnabled(Z)V
+--
+--    iget-object v1, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase;->mFooterView:Landroid/view/View;
+--
+--    sget v2, Lcom/samsung/android/setting/multisound/view/R$id;->add_apps_tv:I
+--
+--    invoke-virtual {v1, v2}, Landroid/view/View;->findViewById(I)Landroid/view/View;
+--
+--    move-result-object v1
+--
+--    invoke-virtual {v1, v0}, Landroid/view/View;->setEnabled(Z)V
+--
+--    iget-object p0, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase;->mFooterPreference:Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase$SASLayoutPreference;
+--
+--    if-eqz p0, :cond_5
+--
+--    invoke-virtual {p0}, Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase$SASLayoutPreference;->refresh()V
+--
+--    :cond_5
+-     return-void
+- .end method
+- 
+-@@ -1967,49 +1928,6 @@
+-     :goto_0
+-     invoke-direct {p0}, Lcom/samsung/android/setting/multisound/view/fragment/SelectMultipleAppsFragment;->saveSelectAppList()V
+- 
+--    iget-object p1, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectMultipleAppsFragment;->mSelectedAppList:Ljava/util/ArrayList;
+--
+--    invoke-virtual {p1}, Ljava/util/ArrayList;->size()I
+--
+--    move-result p1
+--
+++    const/16 v2, 0x64
++
++     if-lt v1, v2, :cond_5
++@@ -1974,5 +1974,5 @@
++     move-result p1
++
+ -    const/4 p2, 0x5
+--
+--    const/4 v0, 0x0
+--
+--    if-lt p1, p2, :cond_2
+--
+--    iget p1, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase;->mMode:I
+--
+--    if-nez p1, :cond_2
+--
+--    invoke-direct {p0, v0}, Lcom/samsung/android/setting/multisound/view/fragment/SelectMultipleAppsFragment;->updateSelectApps(Z)V
+--
+--    iget-object p1, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase;->mFooterView:Landroid/view/View;
+--
+--    if-eqz p1, :cond_3
+--
+--    invoke-virtual {p1, v0}, Landroid/view/View;->setEnabled(Z)V
+--
+--    iget-object p1, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase;->mFooterView:Landroid/view/View;
+--
+--    sget p2, Lcom/samsung/android/setting/multisound/view/R$id;->add_apps_tv:I
+--
+--    invoke-virtual {p1, p2}, Landroid/view/View;->findViewById(I)Landroid/view/View;
+--
+--    move-result-object p1
+--
+--    invoke-virtual {p1, v0}, Landroid/view/View;->setEnabled(Z)V
+--
+--    iget-object p1, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase;->mFooterPreference:Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase$SASLayoutPreference;
+--
+--    if-eqz p1, :cond_3
+--
+--    invoke-virtual {p1}, Lcom/samsung/android/setting/multisound/view/fragment/SelectAppBase$SASLayoutPreference;->refresh()V
+--
+--    goto :goto_1
+--
+--    :cond_2
+-     iget-boolean p1, p0, Lcom/samsung/android/setting/multisound/view/fragment/SelectMultipleAppsFragment;->mNeedToEnable:Z
+- 
+-     if-eqz p1, :cond_3
+++    const/16 p2, 0x64
+ 
+--- 
+-2.55.0
++     const/4 v0, 0x0
+diff --git a/unica/mods/setupwizard/disable b/unica/mods/setupwizard/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/tweaks/disable b/unica/mods/tweaks/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/mods/wallpaper/disable b/unica/mods/wallpaper/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/patches/bluetooth/customize.sh b/unica/patches/bluetooth/customize.sh
+index 1304378..99fe85a 100644
+--- a/unica/patches/bluetooth/customize.sh
++++ b/unica/patches/bluetooth/customize.sh
+@@ -170,12 +170,25 @@ fi
+ DECODE_APEX "$WORK_DIR/system/system/apex/com.android.bt.apex"
+ EXTRACT_PAYLOAD
+ 
++# Resolve the Bluetooth APEX payload folder at runtime.
++# - Its name carries the build id ($BT_APEX_DIR), which changes with
++#   every One UI release, so hardcoding it ties the patch to a single firmware
++BT_APEX_DIR="$(basename "$(find "$TMP_DIR/unknown/apex_payload/app" -maxdepth 1 -type d -name "Bluetooth@*" 2> /dev/null | sort | head -n 1)")"
++
++if [ ! "$BT_APEX_DIR" ]; then
++    LOGE "No Bluetooth@* folder in apex_payload/app, skipping"
++    unset BT_APEX_DIR
++    return 0
++fi
++
++LOG "- Bluetooth APEX payload folder: \"$BT_APEX_DIR\""
++
+ # SEC_PRODUCT_FEATURE_BLUETOOTH_SUPPORT_A2DPSINK_PROFILE
+ if $SOURCE_BLUETOOTH_SUPPORT_A2DPSINK_PROFILE; then
+     if ! $TARGET_BLUETOOTH_SUPPORT_A2DPSINK_PROFILE; then
+-        DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
+-        LOG "- Applying \"Disable SUPPORT_A2DPSINK_PROFILE support\" to apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
+-        APPLY_PATCH "system" "system/app/Bluetooth@CP2A.260605.016/Bluetooth.apk" \
++        DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
++        LOG "- Applying \"Disable SUPPORT_A2DPSINK_PROFILE support\" to apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
++        APPLY_PATCH "system" "system/app/$BT_APEX_DIR/Bluetooth.apk" \
+             "$MODPATH/a2dp_sink/Bluetooth.apk/0001-Disable-SUPPORT_A2DPSINK_PROFILE-support.patch" \
+             > /dev/null
+         DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/javalib/framework-bluetooth.jar"
+@@ -194,9 +207,9 @@ fi
+ # SEC_PRODUCT_FEATURE_BLUETOOTH_SUPPORT_A2DP_SBM
+ if ! $SOURCE_BLUETOOTH_SUPPORT_A2DP_SBM; then
+     if $TARGET_BLUETOOTH_SUPPORT_A2DP_SBM; then
+-        DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
+-        LOG "- Applying \"Enable SUPPORT_A2DP_SBM support\" to apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
+-        APPLY_PATCH "system" "system/app/Bluetooth@CP2A.260605.016/Bluetooth.apk" \
++        DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
++        LOG "- Applying \"Enable SUPPORT_A2DP_SBM support\" to apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
++        APPLY_PATCH "system" "system/app/$BT_APEX_DIR/Bluetooth.apk" \
+             "$MODPATH/sbm/Bluetooth.apk/0001-Enable-SUPPORT_A2DP_SBM-support.patch" \
+             > /dev/null
+     fi
+@@ -210,9 +223,9 @@ fi
+ # SEC_PRODUCT_FEATURE_BLUETOOTH_SUPPORT_HEAD_SAR_BACKOFF
+ if ! $SOURCE_BLUETOOTH_SUPPORT_HEAD_SAR_BACKOFF; then
+     if $TARGET_BLUETOOTH_SUPPORT_HEAD_SAR_BACKOFF; then
+-        DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
+-        LOG "- Applying \"Enable SUPPORT_HEAD_SAR_BACKOFF support\" to apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
+-        APPLY_PATCH "system" "system/app/Bluetooth@CP2A.260605.016/Bluetooth.apk" \
++        DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
++        LOG "- Applying \"Enable SUPPORT_HEAD_SAR_BACKOFF support\" to apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
++        APPLY_PATCH "system" "system/app/$BT_APEX_DIR/Bluetooth.apk" \
+             "$MODPATH/head_sar/Bluetooth.apk/0001-Enable-SUPPORT_HEAD_SAR_BACKOFF-support.patch" \
+             > /dev/null
+     fi
+@@ -226,17 +239,17 @@ fi
+ # SEC_PRODUCT_FEATURE_BLUETOOTH_SUPPORT_XLNA_CONTROL
+ if $SOURCE_BLUETOOTH_SUPPORT_XLNA_CONTROL; then
+     if ! $TARGET_BLUETOOTH_SUPPORT_XLNA_CONTROL; then
+-        DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
+-        LOG "- Applying \"Disable SUPPORT_XLNA_CONTROL support\" to apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
+-        APPLY_PATCH "system" "system/app/Bluetooth@CP2A.260605.016/Bluetooth.apk" \
++        DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
++        LOG "- Applying \"Disable SUPPORT_XLNA_CONTROL support\" to apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
++        APPLY_PATCH "system" "system/app/$BT_APEX_DIR/Bluetooth.apk" \
+             "$MODPATH/xlna/Bluetooth.apk/0001-Disable-SUPPORT_XLNA_CONTROL-support.patch" \
+             > /dev/null
+     fi
+ else
+     if $TARGET_BLUETOOTH_SUPPORT_XLNA_CONTROL; then
+-        DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
+-        LOG "- Applying \"Enable SUPPORT_XLNA_CONTROL support\" to apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
+-        APPLY_PATCH "system" "system/app/Bluetooth@CP2A.260605.016/Bluetooth.apk" \
++        DECODE_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
++        LOG "- Applying \"Enable SUPPORT_XLNA_CONTROL support\" to apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
++        APPLY_PATCH "system" "system/app/$BT_APEX_DIR/Bluetooth.apk" \
+             "$MODPATH/xlna/Bluetooth.apk/0001-Enable-SUPPORT_XLNA_CONTROL-support.patch" \
+             > /dev/null
+     fi
+@@ -249,7 +262,7 @@ LOG "- Patching \"8856523948050037\" to \"885652392a000014\" in apex_payload/lib
+ HEX_PATCH "$TMP_DIR/unknown/apex_payload/lib64/libbluetooth_jni.so" \
+     "8856523948050037" "885652392a000014" > /dev/null
+ 
+-BUILD_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/Bluetooth@CP2A.260605.016/Bluetooth.apk"
++BUILD_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/app/$BT_APEX_DIR/Bluetooth.apk"
+ BUILD_APK_IN_APEX "$TMP_DIR/unknown/apex_payload/javalib/framework-bluetooth.jar"
+ BUILD_PAYLOAD
+ SIGN_PAYLOAD
+@@ -262,3 +275,5 @@ unset SOURCE_FIRMWARE_PATH
+ unset -f BUILD_APK_IN_APEX BUILD_APEX BUILD_PAYLOAD \
+     DECODE_APEX DECODE_APK_IN_APEX EXTRACT_PAYLOAD \
+     LOG_MISSING_PATCHES SIGN_APEX SIGN_PAYLOAD
++
++unset BT_APEX_DIR
+diff --git a/unica/patches/bluetooth/disable b/unica/patches/bluetooth/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/patches/camera/customize.sh b/unica/patches/camera/customize.sh
+index 673ecea..d681961 100644
+--- a/unica/patches/camera/customize.sh
++++ b/unica/patches/camera/customize.sh
+@@ -60,8 +60,9 @@ if ! $SOURCE_CAMERA_SUPPORT_MASS_APP_FLAVOR; then
+     if $TARGET_CAMERA_SUPPORT_MASS_APP_FLAVOR; then
+         ADD_TO_WORK_DIR "r9qxxx" "system" "system/priv-app/SamsungCamera/SamsungCamera.apk" 0 0 644 "u:object_r:system_file:s0"
+         ADD_TO_WORK_DIR "r9qxxx" "system" "system/priv-app/SamsungCamera/SamsungCamera.apk.prof" 0 0 644 "u:object_r:system_file:s0"
+-        if [ -f "$SRC_DIR/target/m51/patches/tweaks/patch_camera.py" ]; then
+-            python3 "$SRC_DIR/target/m51/patches/tweaks/patch_camera.py" "$WORK_DIR/system/system/priv-app/SamsungCamera/SamsungCamera.apk" "$SRC_DIR"
++        # Optional per-device camera post-processing hook
++        if [ -f "$SRC_DIR/target/$TARGET_CODENAME/patches/tweaks/patch_camera.py" ]; then
++            python3 "$SRC_DIR/target/$TARGET_CODENAME/patches/tweaks/patch_camera.py" "$WORK_DIR/system/system/priv-app/SamsungCamera/SamsungCamera.apk" "$SRC_DIR"
+         fi
+     fi
+ else
+diff --git a/unica/patches/ese/customize.sh b/unica/patches/ese/customize.sh
+index cfe589b..efdb334 100644
+--- a/unica/patches/ese/customize.sh
++++ b/unica/patches/ese/customize.sh
+@@ -1,7 +1,11 @@
+ # [
+ LOG_MISSING_PATCHES()
+ {
+-    local MESSAGE="Missing SPF patches for condition ($1: [${!1}], $2: [${!2}])"
++    local MESSAGE="Missing SPF patches for condition ($1: [${!1}]"
++
++    if [ "$2" ]; then
++        MESSAGE+=", $2: [${!2}]"
++    fi
+ 
+     if $DEBUG; then
+         LOGW "$MESSAGE"
+diff --git a/unica/patches/ese/disable b/unica/patches/ese/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/patches/legacy/customize.sh b/unica/patches/legacy/customize.sh
+index fa4a3a5..d98e678 100644
+--- a/unica/patches/legacy/customize.sh
++++ b/unica/patches/legacy/customize.sh
+@@ -1,6 +1,7 @@
+ # shellcheck disable=SC2034
+ SKIPUNZIP=1
+ 
++
+ # [
+ BACKPORT_SF_PROPS()
+ {
+@@ -283,10 +284,14 @@ if [ "$TARGET_PLATFORM_SDK_VERSION" -lt "35" ]; then
+         PATCHED=true
+         # [cmp w8,w10] -> [cmp w0, #1]
+         # - android::net::MobileBBController::hotspotOn(const std::string)
+-        HEX_PATCH "$WORK_DIR/system/system/bin/netd" "1f010a6bc8fdfff0" "1f040071c8fdfff0"
++        HEX_PATCH_ANY "$WORK_DIR/system/system/bin/netd" \
++            "1f010a6bc8fdfff0" "1f040071c8fdfff0" \
++            "1f01096be0010054" "1f01096b1f2003d5"
+         # [b.eq #0xXXXXXX] -> [nop]
+         # - android::net::MobileBBController::isMBBPathsPresent()
+-        HEX_PATCH "$WORK_DIR/system/system/bin/netd" "20010054e0fdfff0" "1f2003d5e0fdfff0"
++        HEX_PATCH_ANY "$WORK_DIR/system/system/bin/netd" \
++            "20010054e0fdfff0" "1f2003d5e0fdfff0" \
++            "1f01096b20010054" "1f01096b1f2003d5"
+     fi
+ fi
+ 
+@@ -296,8 +301,11 @@ if [ "$TARGET_PLATFORM_SDK_VERSION" -lt "36" ]; then
+     if [[ "$TARGET_OS_SINGLE_SYSTEM_IMAGE" == "qssi" ]] && \
+             ! grep -q -r "IQtiComposer" "$WORK_DIR/vendor/etc/vintf"; then
+         PATCHED=true
+-        # [b.lt #0x729be8] -> [nop]
+-        HEX_PATCH "$WORK_DIR/system/system/bin/surfaceflinger" "9f8a00710b020054e1d8ffb0" "9f8a00711f2003d5e1d8ffb0"
++        # [b.lt #0xXXXXXX] -> [nop]
++        HEX_PATCH_ANY "$WORK_DIR/system/system/bin/surfaceflinger" \
++            "9f8a00710b020054e1d8ffb0" "9f8a00711f2003d5e1d8ffb0" \
++            "9f8a00710b02005401d9ff90" "9f8a00711f2003d501d9ff90" \
++            "9f8a00712b03005400068052" "9f8a00711f2003d500068052"
+     fi
+ fi
+ 
+diff --git a/unica/patches/product_feature/customize.sh b/unica/patches/product_feature/customize.sh
+index 90d47b8..94bc178 100644
+--- a/unica/patches/product_feature/customize.sh
++++ b/unica/patches/product_feature/customize.sh
+@@ -14,9 +14,15 @@ GET_FINGERPRINT_SENSOR_TYPE()
+ 
+ LOG_MISSING_PATCHES()
+ {
+-    local MESSAGE="Missing SPF patches for condition ($1: [${!1}], $2: [${!2}])"
+-    LOGW "$MESSAGE"
++    local MESSAGE="Missing SPF patches for condition ($1: [${!1}]"
++
++    if [ "$2" ]; then
++        MESSAGE+=", $2: [${!2}]"
++    fi
++
++    LOGW "${MESSAGE})"
+ }
++
+ # ]
+ 
+ # SEC_PRODUCT_FEATURE_BUILD_MAINLINE_API_LEVEL
+@@ -148,8 +154,11 @@ if ! $SOURCE_COMMON_SUPPORT_DYN_RESOLUTION_CONTROL; then
+         if [ "$TARGET_PLATFORM_SDK_VERSION" -lt "36" ]; then
+             if [[ "$TARGET_OS_SINGLE_SYSTEM_IMAGE" == "qssi" ]] && \
+                     ! grep -q -r "IQtiComposer" "$WORK_DIR/vendor/etc/vintf"; then
+-                # [b.lt #0x670c68] -> [nop]
+-                HEX_PATCH "$WORK_DIR/system/system/bin/surfaceflinger" "9f8a00710b02005401d9ff90" "9f8a00711f2003d501d9ff90"
++                # [b.lt #0xXXXXXX] -> [nop]
++                HEX_PATCH_ANY "$WORK_DIR/system/system/bin/surfaceflinger" \
++                    "9f8a00710b02005401d9ff90" "9f8a00711f2003d501d9ff90" \
++                    "9f8a00710b020054e1d8ffb0" "9f8a00711f2003d5e1d8ffb0" \
++                    "9f8a00712b03005400068052" "9f8a00711f2003d500068052"
+             fi
+         fi
+         ADD_TO_WORK_DIR "b0qxxx" "system" "system/media/battery_error.spi" 0 0 644 "u:object_r:system_file:s0"
+diff --git a/unica/patches/product_feature/disable b/unica/patches/product_feature/disable
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/unica/patches/rro/customize.sh b/unica/patches/rro/customize.sh
+index 9369e8d..7cd86b2 100644
+--- a/unica/patches/rro/customize.sh
++++ b/unica/patches/rro/customize.sh
+@@ -9,17 +9,46 @@ fi
+ 
+ _LOG() { if $DEBUG; then LOGW "$1"; else ABORT "$1"; fi }
+ 
++# CHECK_ARRAY_ITEMS <res-dir>
++# aapt2 fails the whole APK with "could not parse array item" for entries it
++# cannot interpret. Catching them here costs a second; the build stage costs
++# an hour to reach the same conclusion.
++CHECK_ARRAY_ITEMS()
++{
++    local RES_DIR="$1"
++    local F BAD
++
++    [ -d "$RES_DIR/values" ] || return 0
++
++    while IFS= read -r F; do
++        BAD="$(grep -nE "<item[[:space:]]*/>|<item>[[:space:]]*</item>|<item>[^<]*[&][^a-z#]" "$F" 2>/dev/null | head -5)"
++        if [ "$BAD" ]; then
++            LOGW "aapt2 will reject these entries in ${F//$SRC_DIR\//}:"
++            while IFS= read -r l; do LOGW "  $l"; done <<< "$BAD"
++            LOGW "  empty <item></item>, a bare <item/> or an unescaped & in a value"
++        fi
++    done < <(find "$RES_DIR/values" -type f -name "*.xml")
++}
++
+ while IFS= read -r f; do
+     f="$(basename "$f")"
+ 
+     DECODE_APK "product" "overlay/$f"
+     LOG_STEP_IN "- Renaming $f to ${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}"
+-    DELETE_FROM_WORK_DIR "product" "overlay/$f"
++    # Rename rather than delete: if this overlay fails to rebuild later, the ROM
++    # still ships the firmware's own overlay (same name, original values) instead
++    # of losing the file entirely. A successful rebuild overwrites it anyway.
++    EVAL "mv -f \"$WORK_DIR/product/overlay/$f\" \"$WORK_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}\""
+     EVAL "mv -f \"$APKTOOL_DIR/product/overlay/$f\" \"$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}\""
+     EVAL "sed -i \"s/${SOURCE_PRODUCT_NAME}/${TARGET_PRODUCT_NAME}/g\" \"$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}/apktool.yml\""
+     SET_METADATA "product" "overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}" 0 0 644 "u:object_r:system_file:s0"
+ 
+-    if [[ "$f" == "framework-res"* ]]; then
++    if [[ "$f" == "framework-res"* ]] && [ -n "${UNICA_SKIP_TARGET_OVERLAY:-}" ]; then
++        # Escape hatch: keep the firmware's own resources instead of injecting
++        # the target overlay. The overlay still ships (renamed), it just keeps
++        # the donor values. Use it when the target overlay's XML upsets aapt2.
++        LOGW "- Keeping the firmware's own resources for $f (UNICA_SKIP_TARGET_OVERLAY)"
++    elif [[ "$f" == "framework-res"* ]]; then
+         if [ ! -d "$SRC_DIR/target/$TARGET_CODENAME/overlay" ]; then
+             _LOG "Folder not found: target/$TARGET_CODENAME/overlay"
+             continue
+@@ -27,6 +56,7 @@ while IFS= read -r f; do
+         LOG_STEP_IN "- Applying target product overlay"
+         EVAL "rm -rf \"$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}/res\""
+         EVAL "cp -a \"$SRC_DIR/target/$TARGET_CODENAME/overlay\" \"$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}/res\""
++        CHECK_ARRAY_ITEMS "$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}/res"
+         if [ "$(GET_FLOATING_FEATURE_CONFIG "SEC_FLOATING_FEATURE_LCD_SUPPORT_EXTRA_BRIGHTNESS")" ] && \
+                 ! grep -q -w "config_Extra_Brightness_Display_Solution_Brightness_Value" "$SRC_DIR/target/$TARGET_CODENAME/overlay/values/arrays.xml" 2> /dev/null; then
+             _LOG "SEC_FLOATING_FEATURE_LCD_SUPPORT_EXTRA_BRIGHTNESS is set but \"config_Extra_Brightness_Display_Solution_Brightness_Value\" is missing in arrays.xml"

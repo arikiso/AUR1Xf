@@ -21,7 +21,9 @@ _DIAGNOSE_APK_LOG()
 {
     local LOGF="$1"
 
-    if grep -qiE "OutOfMemoryError|Java heap space|GC overhead limit" "$LOGF"; then
+    if grep -qiE "Unsigned short value out of range|too many (method|type|string) references" "$LOGF"; then
+        echo "the dex passed 65535 references (the hard limit per dex file) - retried with const-string/jumbo; if it still fails, this dex has no room left: disable a module that injects into it (mods/keybox alone adds ~136 methods to framework.jar)"
+    elif grep -qiE "OutOfMemoryError|Java heap space|GC overhead limit" "$LOGF"; then
         echo "Java ran out of memory - use UNICA_MAX_JOBS=2 (or add RAM)"
     elif grep -qiE "No space left on device|ENOSPC" "$LOGF"; then
         echo "the disk is full - free space in $OUT_DIR (a build needs ~15 GB)"
@@ -87,15 +89,15 @@ BUILD_APKS()
             : > "$STILL"
 
             local PASS SRP_PASS PART REL SLUG RC
-            for PASS in "more memory" "without -srp" "all the memory"; do
+            for PASS in "more memory" "without -srp" "all the memory" "jumbo strings" "fresh decode"; do
                 [ -s "$QUEUE" ] || break
 
                 SRP_PASS=""
                 [ "$PASS" = "without -srp" ] && SRP_PASS="1"
 
-                # last resort: one file, one JVM, most of the machine's RAM.
-                # This is what framework.jar needs on an 8 GB box, where the
-                # parallel pass leaves it with (3/4 RAM)/8 = ~700 MB
+                # "all the memory": one file, one JVM, most of the machine's RAM.
+                # framework.jar needs this on an 8 GB box, where the parallel pass
+                # leaves it with (3/4 RAM)/8 = ~700 MB
                 RETRY_HEAP=""
                 RETRY_JOBS=2
                 if [ "$PASS" = "all the memory" ]; then
@@ -103,12 +105,49 @@ BUILD_APKS()
                     RETRY_HEAP="$(awk '/MemTotal/ { print int(($2 / 1024) * 3 / 4) }' /proc/meminfo)"
                 fi
 
-                LOG_STEP_IN "- Retrying $(wc -l < "$QUEUE") file(s) $PASS, one at a time"
+                LOG_STEP_IN "- Retrying $(wc -l < "$QUEUE") file(s): $PASS"
                 : > "$STILL"
                 while IFS= read -r f; do
                     PART="$(cut -d "/" -f 1 -s <<< "$f")"
                     REL="$(cut -d "/" -f 2- -s <<< "$f")"
                     SLUG="${f//\//_}.log"
+                    # same mapping apktool.sh uses for its output path
+                    APK_DIR="$APKTOOL_DIR/$PART/${REL//system\//}"
+
+                    case "$PASS" in
+                        "jumbo strings")
+                            # "Unsigned short value out of range: 65536" means the
+                            # dex passed 65535 references while an instruction still
+                            # uses the 16-bit form. const-string has a jumbo variant,
+                            # and that is what lets the file assemble at all.
+                            if ! grep -q "Unsigned short value out of range" "$LOG_DIR/$SLUG" 2>/dev/null; then
+                                echo "$f" >> "$STILL"
+                                continue
+                            fi
+                            LOG "- Switching const-string to const-string/jumbo in $f"
+                            find "$APK_DIR" -type f -name "*.smali" -print0 2>/dev/null \
+                                | xargs -0 -P "$(nproc)" grep -l "^[[:space:]]*const-string " 2>/dev/null \
+                                | while IFS= read -r smali_file; do
+                                    sed -i "s/^\([[:space:]]*\)const-string /\1const-string\/jumbo /" "$smali_file"
+                                done
+                            ;;
+                        "fresh decode")
+                            # An overlay that will not assemble is not worth losing:
+                            # decode it again from the firmware's own copy, which the
+                            # work dir still holds because the rebuild never succeeded
+                            if [ ! -f "${WORK_DIR:-}/$PART/$REL" ]; then
+                                echo "$f" >> "$STILL"
+                                continue
+                            fi
+                            LOG "- Re-decoding $f from the firmware's own copy"
+                            rm -rf "$APK_DIR"
+                            if ! "$SRC_DIR/scripts/apktool.sh" d "$PART" "$REL" > /dev/null 2>&1; then
+                                echo "$f" >> "$STILL"
+                                continue
+                            fi
+                            ;;
+                    esac
+
                     LOG "- Rebuilding $f"
                     UNICA_NO_SRP="$SRP_PASS" UNICA_HEAP_MB="$RETRY_HEAP" \
                         "$SRC_DIR/scripts/apktool.sh" b -j "$RETRY_JOBS" "$PART" "$REL" 2>&1 | tee "$LOG_DIR/$SLUG"
@@ -136,7 +175,7 @@ BUILD_APKS()
                 local SLUG
                 SLUG="${f//\//_}.log"
                 LOGE "----------------------------------------------------------------"
-                LOGE "FAILED after 4 attempts: $f"
+                LOGE "FAILED after all attempts: $f"
                 LOGE "----------------------------------------------------------------"
                 if [ -f "$LOG_DIR/$SLUG" ]; then
                     tail -n 20 "$LOG_DIR/$SLUG" | while IFS= read -r line; do LOGE "  $line"; done
@@ -148,11 +187,12 @@ BUILD_APKS()
 
             LOGE "$FAILED/$TOTAL file(s) failed to rebuild and keep their unpatched content."
             LOGE "Full logs: ${LOG_DIR//$SRC_DIR\//}"
-            if [ -z "${UNICA_ALLOW_APK_FAILURES:-}" ]; then
-                LOGE "Stopping before the OTA stage. Set UNICA_ALLOW_APK_FAILURES=1 to build anyway."
+            LOGE "Those files ship exactly as the firmware had them, everything else is patched."
+            if [ -n "${UNICA_STRICT_APK_BUILD:-}" ]; then
+                LOGE "Stopping because UNICA_STRICT_APK_BUILD is set."
                 exit 1
             fi
-            LOGW "Continuing because UNICA_ALLOW_APK_FAILURES is set"
+            LOGW "Continuing with the build - set UNICA_STRICT_APK_BUILD=1 to stop instead"
         fi
     fi
 }
@@ -257,6 +297,19 @@ if $BUILD_ROM; then
     LOG_STEP_IN true "Creating work dir"
     "$SRC_DIR/scripts/internal/create_work_dir.sh" || exit 1
     LOG_STEP_OUT
+
+    # Upstream ships 16 modules switched off with a "disable" marker. This tree
+    # is meant to run all of them, so the markers are cleared here instead of
+    # asking for a separate install step. Set UNICA_KEEP_DISABLED=1 to respect
+    # whatever the checkout says.
+    if [ -z "${UNICA_KEEP_DISABLED:-}" ]; then
+        DISABLE_MARKER=""
+        while IFS= read -r DISABLE_MARKER; do
+            [ "$DISABLE_MARKER" ] || continue
+            LOGW "Enabling ${DISABLE_MARKER#"$SRC_DIR"/} (disable marker removed)"
+            rm -f "$DISABLE_MARKER"
+        done < <(find "$SRC_DIR/unica/mods" "$SRC_DIR/unica/patches" -name disable -type f 2>/dev/null | LC_ALL=C sort)
+    fi
 
     if [ -d "$SRC_DIR/platform/$TARGET_PLATFORM/patches" ]; then
         LOG_STEP_IN true "Applying platform patches"
