@@ -15,40 +15,129 @@ START_TIME="$(date +%s)"
 SOURCE_FIRMWARE_PATH="$(cut -d "/" -f 1 -s <<< "$SOURCE_FIRMWARE")_$(cut -d "/" -f 2 -s <<< "$SOURCE_FIRMWARE")"
 TARGET_FIRMWARE_PATH="$(cut -d "/" -f 1 -s <<< "$TARGET_FIRMWARE")_$(cut -d "/" -f 2 -s <<< "$TARGET_FIRMWARE")"
 
+# _DIAGNOSE_APK_LOG <log>
+# Turns the wall of text apktool prints into one line that says what to do.
+_DIAGNOSE_APK_LOG()
+{
+    local LOGF="$1"
+
+    if grep -qiE "OutOfMemoryError|Java heap space|GC overhead limit" "$LOGF"; then
+        echo "Java ran out of memory - use UNICA_MAX_JOBS=2 (or add RAM)"
+    elif grep -qiE "No space left on device|ENOSPC" "$LOGF"; then
+        echo "the disk is full - free space in $OUT_DIR (a build needs ~15 GB)"
+    elif grep -qiE "Could not find resources|No resource found|resource .* not found|is not defined" "$LOGF"; then
+        echo "aapt2 could not resolve a resource - the APK was probably rebuilt from an incomplete res/ tree"
+    elif grep -qiE "Duplicate resource|duplicate value|already defined" "$LOGF"; then
+        echo "aapt2 found duplicate resources - usually an overlay built with -srp"
+    elif grep -qiE "Unknown opcode|Invalid instruction|smali|Could not smali|assembl" "$LOGF"; then
+        echo "the smali assembler rejected a patched method - the module's patch needs updating"
+    elif grep -qiE "aapt2|AndroidManifest|brut.androlib" "$LOGF"; then
+        echo "aapt2/apktool rejected the decoded tree - retried without -srp already; the module's res/ patch needs checking"
+    elif grep -qiE "signapk|keytool|certificate" "$LOGF"; then
+        echo "signing failed - check that security/*.pk8 and *.x509.pem are present and readable"
+    else
+        echo "unknown cause - read the log above"
+    fi
+}
+
 BUILD_APKS()
 {
     local MAX_JOBS
-    MAX_JOBS="$(nproc)"
-    [ "$MAX_JOBS" -gt "8" ] && MAX_JOBS="8"
+    # Each apktool instance gets (3/4 of RAM) / JOBS as heap, so on a small
+    # machine framework.jar can be asked to fit in ~1.5 GB and die with an
+    # OutOfMemoryError. UNICA_MAX_JOBS=2 trades time for memory.
+    MAX_JOBS="${UNICA_MAX_JOBS:-$(nproc)}"
+    [ "$MAX_JOBS" -gt "8" ] && [ -z "${UNICA_MAX_JOBS:-}" ] && MAX_JOBS="8"
 
     if [ -d "$APKTOOL_DIR" ]; then
         LOG_STEP_IN true "Building APKs/JARs"
 
         local FAILED_LIST="$TMP_DIR/failed_apks.txt"
-        mkdir -p "$TMP_DIR"
+        local LOG_DIR="$TMP_DIR/apkbuild"
+        mkdir -p "$TMP_DIR" && rm -rf "$LOG_DIR" && mkdir -p "$LOG_DIR"
         : > "$FAILED_LIST"
 
         # Every APK is built independently and failures are collected, so one
-        # bad file no longer hides the other 400: you get the full list once
-        # instead of dying on the first one
+        # bad file no longer hides the others, and each failure keeps its own
+        # log so the reason is printed instead of being buried in the run log
         # shellcheck disable=SC2016
         find "$APKTOOL_DIR" -type d \( -name "*.apk" -o -name "*.jar" \) -print0 | xargs -0 -I "{}" -P "$MAX_JOBS" \
             bash -c '
                 FILE="${1/$APKTOOL_DIR\//}"
                 PARTITION="$(cut -d "/" -f 1 -s <<< "$FILE")"
                 [[ "$PARTITION" != "system" ]] && FILE="$(cut -d "/" -f 2- -s <<< "$FILE")"
-                if ! "$SRC_DIR/scripts/apktool.sh" b -j "$2" "$PARTITION" "$FILE"; then
+                SLUG="${PARTITION}_${FILE//\//_}.log"
+                "$SRC_DIR/scripts/apktool.sh" b -j "$2" "$PARTITION" "$FILE" 2>&1 | tee "$4/$SLUG"
+                RC="${PIPESTATUS[0]}"
+                if [ "$RC" -ne 0 ]; then
                     echo "$PARTITION/$FILE" >> "$3"
+                else
+                    rm -f "$4/$SLUG"
                 fi
-            ' "bash" "{}" "$MAX_JOBS" "$FAILED_LIST"
+            ' "bash" "{}" "$MAX_JOBS" "$FAILED_LIST" "$LOG_DIR"
 
         LOG_STEP_OUT
 
+        # Retry passes. A failure under load is very often not deterministic:
+        # running the file alone gets the whole heap, and dropping -srp gets
+        # past APKs whose resources were already shortened upstream.
         if [ -s "$FAILED_LIST" ]; then
-            LOGE "Failed to build $(wc -l < "$FAILED_LIST") APK(s)/JAR(s):"
-            while IFS= read -r f; do LOGE "  - $f"; done < "$FAILED_LIST"
-            LOGE "Those files keep their unpatched content, so the ROM would be inconsistent."
-            if [ ! "$UNICA_ALLOW_APK_FAILURES" ]; then
+            local QUEUE="$TMP_DIR/apks_to_retry.txt" STILL="$TMP_DIR/apks_still_failing.txt"
+            cp -f "$FAILED_LIST" "$QUEUE"
+            : > "$STILL"
+
+            local PASS SRP_PASS PART REL SLUG RC
+            for PASS in "more memory" "without -srp"; do
+                [ -s "$QUEUE" ] || break
+
+                SRP_PASS=""
+                [ "$PASS" = "without -srp" ] && SRP_PASS="1"
+
+                LOG_STEP_IN "- Retrying $(wc -l < "$QUEUE") file(s) $PASS, one at a time"
+                : > "$STILL"
+                while IFS= read -r f; do
+                    PART="$(cut -d "/" -f 1 -s <<< "$f")"
+                    REL="$(cut -d "/" -f 2- -s <<< "$f")"
+                    SLUG="${f//\//_}.log"
+                    LOG "- Rebuilding $f"
+                    UNICA_NO_SRP="$SRP_PASS" "$SRC_DIR/scripts/apktool.sh" b -j 2 "$PART" "$REL" 2>&1 | tee "$LOG_DIR/$SLUG"
+                    RC="${PIPESTATUS[0]}"
+                    if [ "$RC" -ne 0 ]; then
+                        echo "$f" >> "$STILL"
+                    else
+                        LOG "- $f rebuilt on retry"
+                        rm -f "$LOG_DIR/$SLUG"
+                    fi
+                done < "$QUEUE"
+                cp -f "$STILL" "$QUEUE"
+                LOG_STEP_OUT
+            done
+
+            cp -f "$STILL" "$FAILED_LIST"
+        fi
+
+        if [ -s "$FAILED_LIST" ]; then
+            local TOTAL FAILED
+            TOTAL="$(find "$APKTOOL_DIR" -type d \( -name "*.apk" -o -name "*.jar" \) | wc -l)"
+            FAILED="$(wc -l < "$FAILED_LIST")"
+
+            while IFS= read -r f; do
+                local SLUG
+                SLUG="${f//\//_}.log"
+                LOGE "----------------------------------------------------------------"
+                LOGE "FAILED after 3 attempts: $f"
+                LOGE "----------------------------------------------------------------"
+                if [ -f "$LOG_DIR/$SLUG" ]; then
+                    tail -n 20 "$LOG_DIR/$SLUG" | while IFS= read -r line; do LOGE "  $line"; done
+                    LOGE "  >>> $(_DIAGNOSE_APK_LOG "$LOG_DIR/$SLUG")"
+                else
+                    LOGE "  (no log captured)"
+                fi
+            done < "$FAILED_LIST"
+
+            LOGE "$FAILED/$TOTAL file(s) failed to rebuild and keep their unpatched content."
+            LOGE "Full logs: ${LOG_DIR//$SRC_DIR\//}"
+            if [ -z "${UNICA_ALLOW_APK_FAILURES:-}" ]; then
                 LOGE "Stopping before the OTA stage. Set UNICA_ALLOW_APK_FAILURES=1 to build anyway."
                 exit 1
             fi

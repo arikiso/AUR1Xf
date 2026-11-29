@@ -27,12 +27,25 @@ BUILD()
 
     LOG "- Building ${INPUT_FILE//$WORK_DIR/}"
 
+    # Leftovers from an aborted attempt make apktool refuse to run, which turns
+    # a retry into a guaranteed second failure
+    rm -rf "$OUTPUT_PATH/build" "$OUTPUT_PATH/dist"
+
     # Copy original META-INF
     mkdir -p "$OUTPUT_PATH/build/apk"
-    cp -a "$OUTPUT_PATH/original/META-INF" "$OUTPUT_PATH/build/apk/META-INF"
+    if [ -d "$OUTPUT_PATH/original/META-INF" ]; then
+        cp -a "$OUTPUT_PATH/original/META-INF" "$OUTPUT_PATH/build/apk/META-INF"
+    else
+        LOGW "No original META-INF for ${INPUT_FILE//$WORK_DIR/}, it will be signed without one"
+    fi
 
     # Build APK with --shorten-resource-paths (https://developer.android.com/tools/aapt2#optimize_options)
-    EVAL "apktool -JXmx${HEAP_SIZE}m b -j \"$THREAD_COUNT\" -p \"$FRAMEWORK_DIR\" -srp \"$OUTPUT_PATH\"" || exit 1
+    # -srp is a known source of aapt2 failures on APKs that were already built
+    # with shortened paths (Samsung ships some of them like that) and on RROs,
+    # so UNICA_NO_SRP=1 rebuilds without it
+    local SRP="-srp"
+    [ -n "${UNICA_NO_SRP:-}" ] && SRP=""
+    EVAL "apktool -JXmx${HEAP_SIZE}m b -j \"$THREAD_COUNT\" -p \"$FRAMEWORK_DIR\" $SRP \"$OUTPUT_PATH\"" || exit 1
 
     local FILE_NAME
     FILE_NAME="$(basename "$INPUT_FILE")"

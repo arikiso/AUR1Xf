@@ -48,6 +48,7 @@ APPLY_PATCH()
     local APKTOOL_PATH="$APKTOOL_DIR/$PARTITION/${FILE//system\//}"
 
     if EVAL "LC_ALL=C git apply --directory=\"$APKTOOL_PATH\" --verbose --unsafe-paths \"$PATCH\""; then
+        CHECK_SMALI_LABELS "$APKTOOL_PATH" "$PATCH" || LOGW "Patch \"$PATCH\" leaves a dangling label, the APK will fail to assemble later"
         return 0
     fi
 
@@ -101,6 +102,7 @@ APPLY_PATCH()
         if EVAL "LC_ALL=C patch -p1 -d \"$APKTOOL_PATH\" --fuzz=3 --batch --no-backup-if-mismatch --reject-file=- -i \"$PATCH\" < /dev/null"; then
             LOGW "Patch applied with fuzz"
             rm -rf "$BACKUP_DIR"
+            CHECK_SMALI_LABELS "$APKTOOL_PATH" "$PATCH" || LOGW "Patch \"$PATCH\" leaves a dangling label, the APK will fail to assemble later"
             return 0
         fi
 
@@ -111,6 +113,48 @@ APPLY_PATCH()
 
     LOGE "Patch does not apply to /$PARTITION/$FILE, skipping"
     return 0
+}
+
+# CHECK_SMALI_LABELS <apktool-path> <patch>
+# A smali patch that deletes a label which another instruction still branches to
+# assembles into "Cannot get the location of a label that hasn't been placed
+# yet" - but only hours later, at the APK build stage. This checks the files the
+# patch just touched, so the offending patch is named while it is being applied.
+CHECK_SMALI_LABELS()
+{
+    local APKTOOL_PATH="$1"
+    local PATCH="$2"
+    local F LABEL FOUND=0
+
+    while IFS= read -r F; do
+        [ -f "$APKTOOL_PATH/$F" ] || continue
+        [[ "$F" == *.smali ]] || continue
+
+        while IFS= read -r LABEL; do
+            [ "$LABEL" ] || continue
+            LOGW "Dangling label $LABEL in $F"
+            LOGW "  something still branches to it but the patch removed its definition"
+            FOUND=1
+        done < <(awk '
+            /^[ \t]*:[A-Za-z0-9_]+[ \t]*$/ { l = $0; gsub(/[ \t:]/, "", l); def[l] = 1; next }
+            {
+                s = $0
+                while (match(s, /:[A-Za-z0-9_]+/)) {
+                    pre = (RSTART > 1) ? substr(s, RSTART - 1, 1) : ""
+                    lbl = substr(s, RSTART + 1, RLENGTH - 1)
+                    rest = substr(s, RSTART + RLENGTH, 1)
+                    # "->mMode:I", ":Ljava/lang/String;" and friends are type
+                    # descriptors, not labels
+                    if (pre !~ /[A-Za-z0-9_]/ && rest != ";" && rest != "/" && lbl !~ /^[IZBSCFDJV]$/)
+                        ref[lbl] = 1
+                    s = substr(s, RSTART + RLENGTH)
+                }
+            }
+            END { for (l in ref) if (!(l in def)) print l }
+        ' "$APKTOOL_PATH/$F" | LC_ALL=C sort)
+    done <<< "$(grep -E "^(\+\+\+|---) [ab]/.*\.smali" "$PATCH" | sed -e "s|^[+-][+-][+-] [ab]/||" -e "s|\t.*||" | LC_ALL=C sort -u)"
+
+    return "$FOUND"
 }
 
 # DECODE_APK <partition> <apk/jar>
