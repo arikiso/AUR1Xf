@@ -9,12 +9,36 @@ fi
 
 _LOG() { if $DEBUG; then LOGW "$1"; else ABORT "$1"; fi }
 
+# CHECK_ARRAY_ITEMS <res-dir>
+# aapt2 fails the whole APK with "could not parse array item" for entries it
+# cannot interpret. Catching them here costs a second; the build stage costs
+# an hour to reach the same conclusion.
+CHECK_ARRAY_ITEMS()
+{
+    local RES_DIR="$1"
+    local F BAD
+
+    [ -d "$RES_DIR/values" ] || return 0
+
+    while IFS= read -r F; do
+        BAD="$(grep -nE "<item[[:space:]]*/>|<item>[[:space:]]*</item>|<item>[^<]*[&][^a-z#]" "$F" 2>/dev/null | head -5)"
+        if [ "$BAD" ]; then
+            LOGW "aapt2 will reject these entries in ${F//$SRC_DIR\//}:"
+            while IFS= read -r l; do LOGW "  $l"; done <<< "$BAD"
+            LOGW "  empty <item></item>, a bare <item/> or an unescaped & in a value"
+        fi
+    done < <(find "$RES_DIR/values" -type f -name "*.xml")
+}
+
 while IFS= read -r f; do
     f="$(basename "$f")"
 
     DECODE_APK "product" "overlay/$f"
     LOG_STEP_IN "- Renaming $f to ${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}"
-    DELETE_FROM_WORK_DIR "product" "overlay/$f"
+    # Rename rather than delete: if this overlay fails to rebuild later, the ROM
+    # still ships the firmware's own overlay (same name, original values) instead
+    # of losing the file entirely. A successful rebuild overwrites it anyway.
+    EVAL "mv -f \"$WORK_DIR/product/overlay/$f\" \"$WORK_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}\""
     EVAL "mv -f \"$APKTOOL_DIR/product/overlay/$f\" \"$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}\""
     EVAL "sed -i \"s/${SOURCE_PRODUCT_NAME}/${TARGET_PRODUCT_NAME}/g\" \"$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}/apktool.yml\""
     SET_METADATA "product" "overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}" 0 0 644 "u:object_r:system_file:s0"
@@ -27,6 +51,7 @@ while IFS= read -r f; do
         LOG_STEP_IN "- Applying target product overlay"
         EVAL "rm -rf \"$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}/res\""
         EVAL "cp -a \"$SRC_DIR/target/$TARGET_CODENAME/overlay\" \"$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}/res\""
+        CHECK_ARRAY_ITEMS "$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}/res"
         if [ "$(GET_FLOATING_FEATURE_CONFIG "SEC_FLOATING_FEATURE_LCD_SUPPORT_EXTRA_BRIGHTNESS")" ] && \
                 ! grep -q -w "config_Extra_Brightness_Display_Solution_Brightness_Value" "$SRC_DIR/target/$TARGET_CODENAME/overlay/values/arrays.xml" 2> /dev/null; then
             _LOG "SEC_FLOATING_FEATURE_LCD_SUPPORT_EXTRA_BRIGHTNESS is set but \"config_Extra_Brightness_Display_Solution_Brightness_Value\" is missing in arrays.xml"
