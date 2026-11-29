@@ -43,7 +43,12 @@ while IFS= read -r f; do
     EVAL "sed -i \"s/${SOURCE_PRODUCT_NAME}/${TARGET_PRODUCT_NAME}/g\" \"$APKTOOL_DIR/product/overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}/apktool.yml\""
     SET_METADATA "product" "overlay/${f//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}" 0 0 644 "u:object_r:system_file:s0"
 
-    if [[ "$f" == "framework-res"* ]]; then
+    if [[ "$f" == "framework-res"* ]] && [ -n "${UNICA_SKIP_TARGET_OVERLAY:-}" ]; then
+        # Escape hatch: keep the firmware's own resources instead of injecting
+        # the target overlay. The overlay still ships (renamed), it just keeps
+        # the donor values. Use it when the target overlay's XML upsets aapt2.
+        LOGW "- Keeping the firmware's own resources for $f (UNICA_SKIP_TARGET_OVERLAY)"
+    elif [[ "$f" == "framework-res"* ]]; then
         if [ ! -d "$SRC_DIR/target/$TARGET_CODENAME/overlay" ]; then
             _LOG "Folder not found: target/$TARGET_CODENAME/overlay"
             continue

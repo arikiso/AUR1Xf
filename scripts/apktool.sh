@@ -171,6 +171,15 @@ PREPARE_SCRIPT()
         [ "$THREAD_COUNT" -lt "1" ] && THREAD_COUNT="1"
     fi
 
+    # framework.jar on a small machine needs more heap than (3/4 RAM)/JOBS gives
+    # it. UNICA_HEAP_MB forces a single value regardless of the job count.
+    if [ -n "${UNICA_HEAP_MB:-}" ]; then
+        HEAP_SIZE="$UNICA_HEAP_MB"
+        THREAD_COUNT="$(bc -l <<< "scale=0; $HEAP_SIZE / (1024 * 2)")"
+        [ "$THREAD_COUNT" -lt "1" ] && THREAD_COUNT="1"
+        [ "$THREAD_COUNT" -gt "$(nproc)" ] && THREAD_COUNT="$(nproc)"
+    fi
+
     PARTITION="$1"
     if [ ! "$PARTITION" ]; then
         PRINT_USAGE

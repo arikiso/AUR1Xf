@@ -87,11 +87,21 @@ BUILD_APKS()
             : > "$STILL"
 
             local PASS SRP_PASS PART REL SLUG RC
-            for PASS in "more memory" "without -srp"; do
+            for PASS in "more memory" "without -srp" "all the memory"; do
                 [ -s "$QUEUE" ] || break
 
                 SRP_PASS=""
                 [ "$PASS" = "without -srp" ] && SRP_PASS="1"
+
+                # last resort: one file, one JVM, most of the machine's RAM.
+                # This is what framework.jar needs on an 8 GB box, where the
+                # parallel pass leaves it with (3/4 RAM)/8 = ~700 MB
+                RETRY_HEAP=""
+                RETRY_JOBS=2
+                if [ "$PASS" = "all the memory" ]; then
+                    RETRY_JOBS=1
+                    RETRY_HEAP="$(awk '/MemTotal/ { print int(($2 / 1024) * 3 / 4) }' /proc/meminfo)"
+                fi
 
                 LOG_STEP_IN "- Retrying $(wc -l < "$QUEUE") file(s) $PASS, one at a time"
                 : > "$STILL"
@@ -100,7 +110,8 @@ BUILD_APKS()
                     REL="$(cut -d "/" -f 2- -s <<< "$f")"
                     SLUG="${f//\//_}.log"
                     LOG "- Rebuilding $f"
-                    UNICA_NO_SRP="$SRP_PASS" "$SRC_DIR/scripts/apktool.sh" b -j 2 "$PART" "$REL" 2>&1 | tee "$LOG_DIR/$SLUG"
+                    UNICA_NO_SRP="$SRP_PASS" UNICA_HEAP_MB="$RETRY_HEAP" \
+                        "$SRC_DIR/scripts/apktool.sh" b -j "$RETRY_JOBS" "$PART" "$REL" 2>&1 | tee "$LOG_DIR/$SLUG"
                     RC="${PIPESTATUS[0]}"
                     if [ "$RC" -ne 0 ]; then
                         echo "$f" >> "$STILL"
@@ -125,7 +136,7 @@ BUILD_APKS()
                 local SLUG
                 SLUG="${f//\//_}.log"
                 LOGE "----------------------------------------------------------------"
-                LOGE "FAILED after 3 attempts: $f"
+                LOGE "FAILED after 4 attempts: $f"
                 LOGE "----------------------------------------------------------------"
                 if [ -f "$LOG_DIR/$SLUG" ]; then
                     tail -n 20 "$LOG_DIR/$SLUG" | while IFS= read -r line; do LOGE "  $line"; done
