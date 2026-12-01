@@ -60,9 +60,9 @@ Contributions, suggestions, bug reports, and feature requests are always welcome
 
 ### Core Features
 
-- Based on the latest stable Galaxy S23 FE firmware
+- Based on the latest stable Galaxy S25 FE firmware
 - EROFS-powered filesystem
-- Galaxy S23 FE wallpapers and sounds
+- Galaxy S25 FE wallpapers and sounds
 - Galaxy AI integration:
   - Audio Eraser
   - Browsing Assist
